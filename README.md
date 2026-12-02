@@ -3,9 +3,10 @@
 [![CI](https://github.com/darkosedam-svg/tradingview-webhook-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/darkosedam-svg/tradingview-webhook-relay/actions/workflows/ci.yml)
 
 FastAPI relay that receives TradingView alerts and routes them through
-configurable risk filters to an exchange backend. Today the only working
-backend is a dryrun logger — the Hyperliquid backend is a stub. See
-"Backend status" below before you point real money at this.
+configurable risk filters to an exchange backend. Two backends work today:
+a dryrun logger (the default) and Bybit USDT perpetuals. The Bybit backend
+is tested against a fake server only, and the Hyperliquid backend is a stub.
+See "Backend status" below before you point real money at this.
 
 Built for traders who run TradingView strategies and want a relay they
 control instead of trusting random Discord bots or paying $50/month for a
@@ -16,8 +17,11 @@ black-box copy-trade service.
 - ✅ FastAPI server
 - ✅ Shared-secret authentication, compared in constant time (`hmac.compare_digest`) — not HMAC-signed request bodies, just a secret field the alert must match
 - ✅ Pluggable risk filter pipeline (size cap, symbol allowlist, strategy allowlist, trading hours)
-- ✅ Deterministic client order IDs — the ID is a SHA-256 hash of the alert's strategy/symbol/side/size/order_type, so a duplicate webhook delivery (TV retry) produces the same ID and an exchange can de-duplicate it
+- ✅ Deterministic client order IDs — the ID is a SHA-256 hash of the alert's strategy/symbol/side/size/order_type, so a duplicate webhook delivery (TV retry) produces the same ID
+- ✅ Duplicate filter — the relay itself drops a repeat of the same alert inside `DEDUPE_WINDOW_SECONDS` (default 60), so a TV retry cannot place a second order
+- ✅ Optional open-positions limit (`MAX_OPEN_POSITIONS`) on backends that can report positions (Bybit)
 - ✅ Dryrun mode (default) — logs the order and returns a fake response; no exchange is called
+- ✅ Bybit backend — market orders on USDT perpetuals, sized from `size_usd`; testnet by default
 - ⚠️ Hyperliquid backend is a stub — `HyperliquidBackend.submit()` raises `NotImplementedError` today
 
 ## Backend status
@@ -25,6 +29,7 @@ black-box copy-trade service.
 | Backend | Status |
 |---|---|
 | `dryrun` | Works. Validates the alert, runs risk filters, logs and returns the constructed order. No exchange call. |
+| `bybit` | Works against a fake Bybit server in the test suite (request shape, signing, sizing, error handling). **Not yet run against Bybit itself** — try it on the testnet first. Market orders on USDT perpetuals only. |
 | `hyperliquid` | Not implemented. Selecting `EXCHANGE=hyperliquid` gets you a 501 on every webhook until `HyperliquidBackend.submit()` is wired up to `hyperliquid-execution-toolkit` (which itself is early-stage — see that repo). |
 
 ## Install
@@ -131,9 +136,32 @@ INFO tv_relay.server: Alert accepted: buy BTCUSDT $100 strategy=test cid=4ac05f6
 strategy/symbol/side/size/order_type — a bare hex string, not prefixed with
 `tv-`.
 
-In dryrun mode no real order is sent — only logged. Dryrun is the only
-backend that works today; there is no real exchange backend to switch to
-yet (see "Backend status" above).
+In dryrun mode no real order is sent — only logged.
+
+Send the same alert again within 60 seconds and the relay answers
+`{"status": "duplicate_ignored", ...}` without submitting anything.
+
+### 5. Switch to Bybit (testnet first)
+
+Create an API key on [testnet.bybit.com](https://testnet.bybit.com) with
+**trade permission only** — never withdrawals — then:
+
+```bash
+export EXCHANGE=bybit
+export BYBIT_API_KEY=...
+export BYBIT_API_SECRET=...
+# BYBIT_TESTNET defaults to 1 (testnet). Set it to 0 only for real funds.
+export MAX_OPEN_POSITIONS=2   # optional
+```
+
+How the Bybit backend behaves:
+
+- **Market orders only.** An alert with `"order_type": "limit"` gets a 501, because alerts carry no limit price.
+- **Sizing.** `size_usd` is divided by the last traded price and rounded *down* to the instrument's lot step, so an order never exceeds the size you asked for. If the result is below Bybit's minimum order, the alert fails with a 502 that says so.
+- **`size_usd: 0`** stays signal-only: nothing is sent.
+- **Leverage and margin mode** are whatever your Bybit account is set to; the relay does not change them.
+- **No stop-loss or take-profit** is attached (see the note above).
+- **A failed order is not retried.** If Bybit times out, the relay cannot know whether the order went through. It returns a 502 and treats a repeat of that alert inside the dedupe window as a duplicate, so a retry cannot double the position. Check the exchange before re-sending.
 
 ## Configuration reference
 
@@ -142,13 +170,18 @@ All config is loaded from environment variables.
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `TV_WEBHOOK_SECRET` | ✅ | — | Shared secret matched against alert payload |
-| `EXCHANGE` | | `dryrun` | Backend: `dryrun`, `hyperliquid` |
+| `EXCHANGE` | | `dryrun` | Backend: `dryrun`, `bybit`, `hyperliquid` (stub) |
 | `MAX_POSITION_SIZE_USD` | | `10000` | Reject alerts above this size |
 | `MAX_DAILY_LOSS_USD` | | `1000` | Daily loss circuit breaker (planned) |
 | `ALLOWED_SYMBOLS` | | (all) | Comma-separated symbol allowlist |
 | `ALLOWED_STRATEGIES` | | (all) | Comma-separated strategy allowlist |
 | `ALLOWED_HOURS_UTC_START` | | `0` | Trading window start hour (UTC) |
 | `ALLOWED_HOURS_UTC_END` | | `24` | Trading window end hour (UTC) |
+| `DEDUPE_WINDOW_SECONDS` | | `60` | Ignore a repeat of the same alert inside this window; `0` disables |
+| `MAX_OPEN_POSITIONS` | | `0` (no limit) | Reject an alert for a new symbol once this many symbols are open. Enforced on `bybit` only; `dryrun` has no positions |
+| `BYBIT_API_KEY` | with `bybit` | — | Bybit API key (trade permission only) |
+| `BYBIT_API_SECRET` | with `bybit` | — | Bybit API secret |
+| `BYBIT_TESTNET` | | `1` | `1` = testnet. Set to `0` to trade real funds |
 
 ## Security notes
 
@@ -160,7 +193,11 @@ All config is loaded from environment variables.
 
 **4. Set a reasonable size cap.** The size cap is your last line of defense. A misconfigured TV alert (or a compromised secret) trying to fire $1M orders will hit the cap and reject.
 
-**5. Run in dryrun for at least 48 hours.** Watch the logs. Make sure every alert routes the way you expect. (There is no live backend to switch to yet — see "Backend status" above. This is future work.)
+**5. Run in dryrun for at least 48 hours, then on the Bybit testnet.** Watch the logs. Make sure every alert routes the way you expect before `BYBIT_TESTNET=0`.
+
+**6. Use a trade-only API key.** Never give the relay a key that can withdraw.
+
+**7. Run a single process.** The duplicate filter keeps its memory in the process: it resets on restart and is not shared between workers, so `--workers 2` would let a duplicate through.
 
 ## Adding a new exchange backend
 
@@ -177,7 +214,11 @@ class MyExchangeBackend:
         ...
 ```
 
-Then register it in `get_backend` in `tv_relay/backends.py`.
+Then register it in `get_backend` in `tv_relay/backends.py`. Raise
+`BackendError` for anything the exchange refuses — its message is returned
+to the webhook caller, so keep credentials out of it. If the backend also
+implements `async def open_symbols(self) -> set[str]`, the relay enforces
+`MAX_OPEN_POSITIONS` against it. `BybitBackend` is a worked example.
 
 ## Adding a new risk filter
 
@@ -205,7 +246,7 @@ Add it to `DEFAULT_FILTERS` in `tv_relay/filters.py` (or pass a custom list to `
 pytest tests/
 ```
 
-34 tests should pass. The test suite covers:
+83 tests should pass. None of them contacts a real exchange. The test suite covers:
 
 - TV alert validation (Pydantic models)
 - Each filter in isolation
@@ -215,6 +256,8 @@ pytest tests/
 - End-to-end webhook flow
 - The dryrun backend's log line
 - The `tv-relay` CLI's argument parsing and entry point
+- The Bybit backend against a fake HTTP server: order shape, request signing, USD-to-quantity sizing and rounding, minimum-order refusal, error handling
+- The duplicate filter and the open-positions limit in the webhook flow
 
 ## What this library is NOT
 
@@ -225,7 +268,7 @@ pytest tests/
 
 ## Related projects
 
-- [`hyperliquid-execution-toolkit`](https://github.com/darkosedam-svg/hyperliquid-execution-toolkit) — the execution layer this relay is meant to route orders through when `EXCHANGE=hyperliquid`; note that both the relay's Hyperliquid backend and much of that toolkit's client are still unimplemented
+- [`hyperliquid-execution-toolkit`](https://github.com/darkosedam-svg/hyperliquid-execution-toolkit) — the execution layer this relay is meant to route orders through when `EXCHANGE=hyperliquid`; note that both the relay's Hyperliquid backend and much of that toolkit's client are still unimplemented (Bybit is the working live backend for now)
 - [`ict-smc-detector`](https://github.com/darkosedam-svg/ict-smc-detector) — pattern detection for ICT/SMC concepts on OHLCV data
 
 ## Hire me

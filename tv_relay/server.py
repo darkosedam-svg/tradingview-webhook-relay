@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
@@ -10,8 +11,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
-from .backends import alert_to_order, get_backend
+from .backends import BackendError, alert_to_order, get_backend
 from .config import Config
+from .dedupe import Deduper
 from .filters import run_filters
 from .models import TVAlert
 
@@ -21,10 +23,8 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize state on startup; clean up on shutdown."""
-    config = Config()
-    backend = get_backend(config.exchange)
-    app.state.config = config
-    app.state.backend = backend
+    _init_state(app)
+    config = app.state.config
     logger.info(
         "TV relay starting: exchange=%s, max_size=$%s, daily_loss_cap=$%s",
         config.exchange,
@@ -35,12 +35,25 @@ async def lifespan(app: FastAPI):
     logger.info("TV relay shutting down")
 
 
+def _init_state(app: FastAPI) -> None:
+    """Build config, backend and per-process state. Idempotent."""
+    if hasattr(app.state, "config"):
+        return
+    config = Config()
+    app.state.config = config
+    app.state.backend = get_backend(config.exchange, config)
+    app.state.deduper = Deduper(config.dedupe_window_seconds)
+    # One alert at a time: the duplicate check and the open-positions check
+    # both read state that the order they guard is about to change.
+    app.state.lock = asyncio.Lock()
+
+
 def create_app() -> FastAPI:
     """Construct the FastAPI app. Used by tests and the CLI."""
     app = FastAPI(
         title="TradingView Webhook Relay",
         version="1.0.0",
-        description="Relay from TV alerts to crypto exchanges — dry-run backend only",
+        description="Relay from TV alerts to crypto exchanges — dry-run and Bybit backends",
         lifespan=lifespan,
     )
 
@@ -58,12 +71,11 @@ def create_app() -> FastAPI:
         """
         # Lazy state init in case lifespan didn't run (e.g., direct ASGI
         # invocation without context manager). Idempotent.
-        if not hasattr(request.app.state, "config"):
-            request.app.state.config = Config()
-            request.app.state.backend = get_backend(request.app.state.config.exchange)
+        _init_state(request.app)
 
         config: Config = request.app.state.config
         backend = request.app.state.backend
+        deduper: Deduper = request.app.state.deduper
 
         try:
             payload = await request.json()
@@ -112,19 +124,61 @@ def create_app() -> FastAPI:
 
         # Convert to order and submit
         order = alert_to_order(alert)
-        try:
-            response = await backend.submit(order)
-        except NotImplementedError as e:
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail=str(e),
-            )
-        except Exception:
-            logger.exception("Backend submit failed for cid=%s", order.client_order_id)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Exchange backend error",
-            )
+
+        async with request.app.state.lock:
+            if deduper.seen_recently(order.client_order_id):
+                logger.info(
+                    "Duplicate alert ignored: strategy=%s symbol=%s cid=%s",
+                    order.strategy, order.symbol, order.client_order_id,
+                )
+                return JSONResponse(content={
+                    "status": "duplicate_ignored",
+                    "client_order_id": order.client_order_id,
+                })
+
+            try:
+                if config.max_open_positions > 0 and hasattr(backend, "open_symbols"):
+                    open_symbols = await backend.open_symbols()
+                    if (
+                        order.symbol not in open_symbols
+                        and len(open_symbols) >= config.max_open_positions
+                    ):
+                        reason = (
+                            f"{len(open_symbols)} symbols already open; "
+                            f"max is {config.max_open_positions}"
+                        )
+                        logger.info(
+                            "Alert rejected by max_open_positions: %s | strategy=%s symbol=%s",
+                            reason, order.strategy, order.symbol,
+                        )
+                        return JSONResponse(content={
+                            "status": "rejected",
+                            "rejected_by": "max_open_positions",
+                            "reason": reason,
+                        })
+
+                # Remember the alert before sending. If the exchange times out
+                # we cannot know whether the order went through, and a retry
+                # inside the window must not place it a second time.
+                deduper.record(order.client_order_id)
+                response = await backend.submit(order)
+            except NotImplementedError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                    detail=str(e),
+                )
+            except BackendError as e:
+                logger.error("Backend error for cid=%s: %s", order.client_order_id, e)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Exchange backend error: {e}",
+                ) from e
+            except Exception:
+                logger.exception("Backend submit failed for cid=%s", order.client_order_id)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Exchange backend error",
+                )
 
         logger.info(
             "Alert accepted: %s %s $%s strategy=%s cid=%s",

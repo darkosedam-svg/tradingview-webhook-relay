@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "tradingview-webhook-relay"
 version = "1.0.0"
-description = "FastAPI relay from TradingView alerts to exchange orders — risk filters plus a dry-run backend; no live exchange backend yet"
+description = "FastAPI relay from TradingView alerts to exchange orders — risk filters, duplicate filtering, a dry-run backend and a Bybit backend"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
     { name = "Darko Vlahovic", email = "jessuskrist84@gmail.com" }
 ]
-keywords = ["tradingview", "webhook", "fastapi", "trading", "crypto", "hyperliquid"]
+keywords = ["tradingview", "webhook", "fastapi", "trading", "crypto", "bybit", "hyperliquid"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -26,6 +26,7 @@ dependencies = [
     "fastapi>=0.104",
     "uvicorn[standard]>=0.24",
     "pydantic>=2.0",
+    "httpx>=0.25",
 ]
 
 [project.optional-dependencies]
@@ -33,7 +34,6 @@ dev = [
     "pytest>=7.4",
     "pytest-asyncio>=0.23",
     "pytest-cov>=4.1",
-    "httpx>=0.25",
     "ruff>=0.1",
     "mypy>=1.5",
 ]
